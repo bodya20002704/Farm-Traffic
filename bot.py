@@ -1,99 +1,155 @@
+import os
+import sqlite3
+import random
+import string
 import asyncio
-import logging
-from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart, CommandObject
-from aiogram.utils.keyboard import InlineKeyboardBuilder
+from datetime import datetime
+from fastapi import FastAPI, Request
+from fastapi.responses import RedirectResponse
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+import uvicorn
 
-# 1. Встав сюди токен від @BotFather
-BOT_TOKEN = 9017755679:AAHUAuG9M5O56z7fKugTpFfg_pdg1gj5YBE
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+BASE_URL = os.getenv("BASE_URL", "")
 
-# 2. Вкажи свої канали (бот має бути адміном у кожному з них!)
-SPONSOR_CHANNELS = [
-    {
-        "Новини": "🔥 Канал #1
-        "link": "https://t.me/+uyDPBnTLpm44ZGIy",
-    },
-    {
-
-# 3. Куди переливаємо трафік після підписки (оффер, приватний канал або лінк)
-TARGET_LINK = "https://t.me/+Ff6C3hkqYowwOGJi"
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+app = FastAPI()
 
 
-async def check_subscriptions(user_id: int) -> bool:
-  for channel in SPONSOR_CHANNELS:
-    try:
-      member = await bot.get_chat_member(
-          chat_id=channel["chat_id"], user_id=user_id
-      )
-      if member.status in ["left", "kicked"]:
-        return False
-    except Exception as e:
-      logging.error(f"Помилка перевірки {channel['chat_id']}: {e}")
-      return False
-  return True
-
-
-def get_sub_keyboard():
-  builder = InlineKeyboardBuilder()
-  for ch in SPONSOR_CHANNELS:
-    builder.row(
-        types.InlineKeyboardButton(
-            text=f"📌 Підписатися: {ch['name']}", url=ch["link"]
+def init_db():
+    conn = sqlite3.connect("tracker.db")
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS links (
+            slug TEXT PRIMARY KEY,
+            target_url TEXT,
+            label TEXT
         )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS clicks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug TEXT,
+            ip_hash TEXT,
+            clicked_at TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+def generate_slug(length=6):
+    return "".join(random.choices(string.ascii_letters + string.digits, k=length))
+
+
+@app.get("/r/{slug}")
+async def redirect_link(slug: str, request: Request):
+    conn = sqlite3.connect("tracker.db")
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT target_url FROM links WHERE slug = ?", (slug,))
+    row = cursor.fetchone()
+
+    if not row:
+        conn.close()
+        return {"error": "Посилання не знайдено"}
+
+    target_url = row[0]
+    client_ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "")
+    user_agent = request.headers.get("user-agent", "")
+    ip_hash = str(hash(f"{client_ip}_{user_agent}_{datetime.now().strftime('%Y-%m-%d')}"))
+
+    cursor.execute(
+        "INSERT INTO clicks (slug, ip_hash, clicked_at) VALUES (?, ?, ?)",
+        (slug, ip_hash, datetime.now().isoformat()),
     )
-  builder.row(
-      types.InlineKeyboardButton(
-          text="✅ Я підписався, дай посилання", callback_data="check_sub"
-      )
-  )
-  return builder.as_markup()
+    conn.commit()
+    conn.close()
+
+    return RedirectResponse(url=target_url, status_code=302)
 
 
-@dp.message(CommandStart())
-async def start_handler(message: types.Message, command: CommandObject):
-  utm_source = command.args if command.args else "direct"
-  logging.info(f"Юзер {message.from_user.id} | Мітка: {utm_source}")
-
-  if await check_subscriptions(message.from_user.id):
-    await send_target_content(message)
-  else:
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
     await message.answer(
-        "🔒 <b>Щоб отримати доступ, підпишись на канали:</b>\n\n"
-        "Підпишись на канали нижче та натисни кнопку перевірки.",
-        reply_markup=get_sub_keyboard(),
-        parse_mode="HTML",
+        "👋 **Вітаю в Трекер-Боті!**\n\n"
+        "Створити трекінгове посилання:\n"
+        "`/create https://твій-оффер.com мітка`\n\n"
+        "Переглянути статистику:\n"
+        "`/stats`",
+        parse_mode="Markdown",
     )
 
 
-@dp.callback_query(F.data == "check_sub")
-async def process_check_sub(callback: types.CallbackQuery):
-  if await check_subscriptions(callback.from_user.id):
-    await callback.message.delete()
-    await send_target_content(callback.message)
-  else:
-    await callback.answer(
-        "❌ Ти підписався не на всі канали!", show_alert=True
+@dp.message(Command("create"))
+async def cmd_create(message: types.Message):
+    args = message.text.split(maxsplit=2)
+    if len(args) < 2:
+        await message.answer("❌ Формат: `/create https://site.com мітка`", parse_mode="Markdown")
+        return
+
+    target_url = args[1]
+    label = args[2] if len(args) > 2 else "Без мітки"
+    slug = generate_slug()
+
+    conn = sqlite3.connect("tracker.db")
+    cursor = conn.cursor()
+    cursor.execute("INSERT INTO links (slug, target_url, label) VALUES (?, ?, ?)", (slug, target_url, label))
+    conn.commit()
+    conn.close()
+
+    base = BASE_URL.rstrip("/")
+    short_link = f"{base}/r/{slug}" if base else f"/r/{slug}"
+    await message.answer(
+        f"✅ **Посилання створено!**\n\n"
+        f"🏷 **Мітка:** {label}\n"
+        f"🔗 **Трекінг-лінк:** `{short_link}`\n"
+        f"🎯 **Цільова сторінка:** {target_url}",
+        parse_mode="Markdown",
     )
 
 
-async def send_target_content(message: types.Message):
-  builder = InlineKeyboardBuilder()
-  builder.row(
-      types.InlineKeyboardButton(text="🚀 Перейти далі", url=TARGET_LINK)
-  )
-  await message.answer(
-      "🎉 <b>Доступ відкрито!</b>\n\nТисни кнопку нижче:",
-      reply_markup=builder.as_markup(),
-      parse_mode="HTML",
-  )
+@dp.message(Command("stats"))
+async def cmd_stats(message: types.Message):
+    conn = sqlite3.connect("tracker.db")
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT slug, target_url, label FROM links")
+    links = cursor.fetchall()
+
+    if not links:
+        await message.answer("Поки немає створених посилань.")
+        conn.close()
+        return
+
+    text = "📊 **Статистика переходів:**\n\n"
+    for slug, target, label in links:
+        cursor.execute("SELECT COUNT(*) FROM clicks WHERE slug = ?", (slug,))
+        total_clicks = cursor.fetchone()[0]
+
+        cursor.execute("SELECT COUNT(DISTINCT ip_hash) FROM clicks WHERE slug = ?", (slug,))
+        uniq_clicks = cursor.fetchone()[0]
+
+        text += (
+            f"🔹 **{label}** (`/r/{slug}`)\n"
+            f"👆 Кліків: **{total_clicks}** | 👤 Унікальних: **{uniq_clicks}**\n\n"
+        )
+
+    conn.close()
+    await message.answer(text, parse_mode="Markdown")
 
 
 async def main():
-  logging.basicConfig(level=logging.INFO)
-  await dp.start_polling(bot)
+    config = uvicorn.Config(app=app, host="0.0.0.0", port=int(os.getenv("PORT", 8000)))
+    server = uvicorn.Server(config)
+    asyncio.create_task(server.serve())
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
-  asyncio.run(main())
+    asyncio.run(main())
